@@ -17,22 +17,22 @@ var HTTPModule = fx.Options(
 )
 
 // ProvideHTTPServer constructs the HTTP server from gateway config.
-func ProvideHTTPServer(cfg *config.Config, lg logging.Logger) (httpserver.Server, error) {
+func ProvideHTTPServer(cfg *config.Config, lg logging.Logger, orderAffinity migration.OrderAffinity, sessionAffinity migration.SessionAffinity) (httpserver.Server, error) {
 	if cfg.Monolith.BaseURL == "" {
-		return httpserver.NewServer(cfg.HTTP, lg)
+		return httpserver.NewServer(cfg.HTTP, lg, orderAffinity, sessionAffinity)
 	}
 	readFallback, err := migration.NewFallbackReadClient(cfg.Monolith.BaseURL, cfg.Monolith.RateLimitBypassToken, cfg.Monolith.HTTPTimeout)
 	if err != nil {
 		return nil, err
 	}
 	if !cfg.Migration.WriteFallback {
-		return httpserver.NewServer(cfg.HTTP, lg, readFallback)
+		return httpserver.NewServer(cfg.HTTP, lg, readFallback, orderAffinity, sessionAffinity)
 	}
 	fallback, err := migration.NewFallbackWriteClient(cfg.Monolith.BaseURL, cfg.Monolith.RateLimitBypassToken, cfg.Monolith.HTTPTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return httpserver.NewServer(cfg.HTTP, lg, fallback, readFallback)
+	return httpserver.NewServer(cfg.HTTP, lg, fallback, readFallback, orderAffinity, sessionAffinity)
 }
 
 // InvokeRunHTTPServer starts and stops the HTTP server with FX lifecycle hooks.

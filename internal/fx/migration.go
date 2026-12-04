@@ -17,6 +17,7 @@ import (
 var MigrationModule = fx.Options(
 	fx.Provide(ProvideMigrationRedis),
 	fx.Provide(ProvideSessionAffinity),
+	fx.Provide(ProvideOrderAffinity),
 	fx.Provide(ProvideLegacyRegistrationClient),
 	fx.Provide(ProvideLegacyReadClient),
 	fx.Provide(ProvideLegacySearchClient),
@@ -34,6 +35,11 @@ func ProvideMigrationRedis(lc fx.Lifecycle, cfg *config.Config) (*redis.Client, 
 // ProvideSessionAffinity constructs the Redis-backed legacy session owner store.
 func ProvideSessionAffinity(client *redis.Client, cfg *config.Config) (migration.SessionAffinity, error) {
 	return migration.NewRedisSessionAffinity(client, cfg.Monolith.AffinityTTL)
+}
+
+// ProvideOrderAffinity constructs the Redis-backed order owner store.
+func ProvideOrderAffinity(client *redis.Client, cfg *config.Config) (migration.OrderAffinity, error) {
+	return migration.NewRedisOrderAffinity(client, cfg.Monolith.AffinityTTL)
 }
 
 // ProvideLegacyRegistrationClient constructs the monolith registration adapter.
