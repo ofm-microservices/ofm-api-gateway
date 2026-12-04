@@ -110,22 +110,30 @@ func (r *jwtPrincipalResolver) extractClaims(header string) (*commonjwt.Claims, 
 }
 
 func principalFromAuthorization(header, secret string) string {
-	if strings.TrimSpace(header) == "" || strings.TrimSpace(secret) == "" {
-		return ""
-	}
-	token, err := commonjwt.ParseBearer(header)
-	if err != nil {
-		return ""
-	}
-	verifier, err := commonjwt.NewVerifier(commonjwt.Config{Secret: secret})
-	if err != nil {
-		return ""
-	}
-	claims, err := verifier.Validate(token)
-	if err != nil {
+	claims := claimsFromAuthorization(header, secret)
+	if claims == nil {
 		return ""
 	}
 	return strings.TrimSpace(claims.Subject)
+}
+
+func claimsFromAuthorization(header, secret string) *commonjwt.Claims {
+	if strings.TrimSpace(header) == "" || strings.TrimSpace(secret) == "" {
+		return nil
+	}
+	token, err := commonjwt.ParseBearer(header)
+	if err != nil {
+		return nil
+	}
+	verifier, err := commonjwt.NewVerifier(commonjwt.Config{Secret: secret})
+	if err != nil {
+		return nil
+	}
+	claims, err := verifier.Validate(token)
+	if err != nil || claims == nil || strings.TrimSpace(claims.Subject) == "" {
+		return nil
+	}
+	return claims
 }
 
 func (r *jwtPrincipalResolver) Claims(c *fiber.Ctx) (*commonjwt.Claims, error) {

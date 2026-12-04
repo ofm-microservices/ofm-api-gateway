@@ -3,12 +3,16 @@ package appfx
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"api-gateway/config"
 	gateway "api-gateway/internal/domain"
+	"api-gateway/internal/migration"
 	grpcclient "api-gateway/internal/presentation/grpc"
 	"github.com/gofiber/fiber/v2"
 	"github.com/ofm-microservices/ofm-common/pkg/logging"
@@ -28,6 +32,19 @@ func TestFX(t *testing.T) {
 
 type lifecycleStub struct {
 	hooks []fx.Hook
+}
+
+type sessionAffinityStub struct{ legacy map[string]bool }
+
+var _ migration.SessionAffinity = (*sessionAffinityStub)(nil)
+
+func (s *sessionAffinityStub) SetLegacy(_ context.Context, sessionID string) error {
+	s.legacy[sessionID] = true
+	return nil
+}
+
+func (s *sessionAffinityStub) IsLegacy(_ context.Context, sessionID string) (bool, error) {
+	return s.legacy[sessionID], nil
 }
 
 func (l *lifecycleStub) Append(h fx.Hook) {
@@ -550,9 +567,33 @@ var _ = Describe("FX providers", func() {
 	})
 
 	It("constructs the HTTP server", func() {
-		httpSrv, err := ProvideHTTPServer(cfg, lg)
+		httpSrv, err := ProvideHTTPServer(cfg, lg, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(httpSrv).NotTo(BeNil())
+	})
+
+	It("passes registration session affinity to the HTTP fallback middleware", func() {
+		legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			Expect(r.URL.Path).To(Equal("/api/v2/auth/sign-up"))
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"session_id":"legacy-session"}`))
+		}))
+		defer legacy.Close()
+
+		cfg.Monolith.BaseURL = legacy.URL
+		cfg.Migration.WriteFallback = true
+		affinity := &sessionAffinityStub{legacy: make(map[string]bool)}
+		httpSrv, err := ProvideHTTPServer(cfg, lg, nil, affinity)
+		Expect(err).NotTo(HaveOccurred())
+		httpSrv.App().Post("/api/v2/auth/sign-up", func(*fiber.Ctx) error {
+			return fiber.ErrServiceUnavailable
+		})
+
+		resp, err := httpSrv.App().Test(httptest.NewRequest(http.MethodPost, "/api/v2/auth/sign-up", strings.NewReader(`{"email":"test@example.com"}`)), -1)
+		Expect(err).NotTo(HaveOccurred())
+		defer resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusAccepted))
+		Expect(affinity.legacy["legacy-session"]).To(BeTrue())
 	})
 
 	It("registers the HTTP server lifecycle hook", func() {

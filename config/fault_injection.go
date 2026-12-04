@@ -2,9 +2,8 @@ package config
 
 import "time"
 
-// FaultInjectionConfig controls test-only failures at the gateway HTTP
-// boundary. It is deliberately disabled unless explicitly enabled in a
-// non-production environment.
+// FaultInjectionConfig controls synthetic failures on outbound dependency
+// calls. It is disabled unless explicitly enabled outside production.
 type FaultInjectionConfig struct {
 	Enabled     bool          `env:"FAULT_INJECTION_ENABLED" envDefault:"false"`
 	Profile     string        `env:"FAULT_INJECTION_PROFILE" envDefault:"none"`
