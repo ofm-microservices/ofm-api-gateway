@@ -38,12 +38,12 @@ type sessionAffinityStub struct{ legacy map[string]bool }
 
 var _ migration.SessionAffinity = (*sessionAffinityStub)(nil)
 
-func (s *sessionAffinityStub) SetLegacy(_ context.Context, sessionID string) error {
+func (s *sessionAffinityStub) SetLegacySession(_ context.Context, sessionID string) error {
 	s.legacy[sessionID] = true
 	return nil
 }
 
-func (s *sessionAffinityStub) IsLegacy(_ context.Context, sessionID string) (bool, error) {
+func (s *sessionAffinityStub) IsLegacySession(_ context.Context, sessionID string) (bool, error) {
 	return s.legacy[sessionID], nil
 }
 
@@ -567,7 +567,7 @@ var _ = Describe("FX providers", func() {
 	})
 
 	It("constructs the HTTP server", func() {
-		httpSrv, err := ProvideHTTPServer(cfg, lg, nil, nil)
+		httpSrv, err := ProvideHTTPServer(cfg, lg, nil, nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(httpSrv).NotTo(BeNil())
 	})
@@ -583,7 +583,7 @@ var _ = Describe("FX providers", func() {
 		cfg.Monolith.BaseURL = legacy.URL
 		cfg.Migration.WriteFallback = true
 		affinity := &sessionAffinityStub{legacy: make(map[string]bool)}
-		httpSrv, err := ProvideHTTPServer(cfg, lg, nil, affinity)
+		httpSrv, err := ProvideHTTPServer(cfg, lg, nil, affinity, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		httpSrv.App().Post("/api/v2/auth/sign-up", func(*fiber.Ctx) error {
 			return fiber.ErrServiceUnavailable

@@ -1,6 +1,8 @@
 package http
 
 import (
+	"strings"
+
 	requestmetadata "github.com/ofm-microservices/ofm-common/pkg/observability/metadata"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -15,7 +17,7 @@ type fiberCarrier struct {
 	h *fasthttp.RequestHeader
 }
 
-func (c fiberCarrier) Get(key string) string { return string(c.h.Peek(key)) }
+func (c fiberCarrier) Get(key string) string { return strings.Clone(string(c.h.Peek(key))) }
 func (c fiberCarrier) Set(key, value string) { c.h.Set(key, value) }
 func (c fiberCarrier) Keys() []string {
 	keys := make([]string, 0)
@@ -33,29 +35,37 @@ func tracingMiddleware() fiber.Handler {
 		}
 
 		ctx := otel.GetTextMapPropagator().Extract(c.UserContext(), fiberCarrier{h: &c.Request().Header})
-		ctx, span := tracer.Start(ctx, c.Method()+" "+c.Path(),
+		method := strings.Clone(c.Method())
+		path := strings.Clone(c.Path())
+		testRunID := strings.Clone(c.Get("X-Test-Run-ID"))
+		testScenarioID := strings.Clone(c.Get("X-Test-Scenario"))
+		faultProfile := strings.Clone(c.Get("X-Fault-Profile"))
+		faultTarget := strings.Clone(c.Get("X-Fault-Target"))
+		requestID := strings.Clone(c.Get("X-Request-ID"))
+		correlationID := strings.Clone(c.Get("X-Correlation-ID"))
+		idempotencyKey := strings.Clone(c.Get("Idempotency-Key"))
+		ctx, span := tracer.Start(ctx, method+" "+path,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(
-				attribute.String("http.method", c.Method()),
-				attribute.String("http.target", c.Path()),
-				attribute.String("ofm.test_run_id", c.Get("X-Test-Run-ID")),
-				attribute.String("ofm.scenario_id", c.Get("X-Test-Scenario")),
-				attribute.String("ofm.fault_profile", c.Get("X-Fault-Profile")),
-				attribute.String("ofm.fault_target", c.Get("X-Fault-Target")),
+				attribute.String("http.method", method),
+				attribute.String("ofm.test_run_id", testRunID),
+				attribute.String("ofm.scenario_id", testScenarioID),
+				attribute.String("ofm.fault_profile", faultProfile),
+				attribute.String("ofm.fault_target", faultTarget),
 			),
 		)
 		ctx = requestmetadata.WithValues(ctx, requestmetadata.Values{
-			RequestID: c.Get("X-Request-ID"), CorrelationID: c.Get("X-Correlation-ID"), IdempotencyKey: c.Get("Idempotency-Key"), TestRunID: c.Get("X-Test-Run-ID"), TestScenarioID: c.Get("X-Test-Scenario"),
+			RequestID: requestID, CorrelationID: correlationID, IdempotencyKey: idempotencyKey, TestRunID: testRunID, TestScenarioID: testScenarioID,
 		})
 		defer span.End()
 		c.SetUserContext(ctx)
 
 		err := c.Next()
-		route := c.Route().Path
+		route := strings.Clone(c.Route().Path)
 		if route == "" {
 			route = "unknown"
 		}
-		span.SetName(route)
+		span.SetName(method + " " + route)
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
@@ -73,7 +83,7 @@ type responseCarrier struct {
 	h *fasthttp.ResponseHeader
 }
 
-func (c responseCarrier) Get(key string) string { return string(c.h.Peek(key)) }
+func (c responseCarrier) Get(key string) string { return strings.Clone(string(c.h.Peek(key))) }
 func (c responseCarrier) Set(key, value string) { c.h.Set(key, value) }
 func (c responseCarrier) Keys() []string {
 	keys := make([]string, 0)

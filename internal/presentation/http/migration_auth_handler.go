@@ -94,7 +94,7 @@ func (h *migrationAuthHandler) signUp(c *fiber.Ctx) error {
 	// monolith outbox is the source of truth for replay; Redis is only needed
 	// for interactive legacy verify/complete requests.
 	if c.Get("X-Command-ID") == "" && c.Get("X-Recovery-Loop-Guard") != "true" && c.Get("X-Recovery-Replay") != "true" {
-		if err := h.affinity.SetLegacy(c.UserContext(), legacyResult.SessionID); err != nil {
+		if err := h.affinity.SetLegacySession(c.UserContext(), legacyResult.SessionID); err != nil {
 			h.log.Error("store legacy registration affinity failed", logging.Err(err))
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
 		}
@@ -110,7 +110,7 @@ func (h *migrationAuthHandler) verifyEmail(c *fiber.Ctx) error {
 	if strings.TrimSpace(req.SessionID) == "" || strings.TrimSpace(req.ClientID) == "" || strings.TrimSpace(req.Code) == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid verification request"})
 	}
-	isLegacy, err := h.affinity.IsLegacy(c.UserContext(), req.SessionID)
+	isLegacy, err := h.affinity.IsLegacySession(c.UserContext(), req.SessionID)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
 	}
@@ -136,7 +136,7 @@ func (h *migrationAuthHandler) complete(c *fiber.Ctx) error {
 	if strings.TrimSpace(req.SessionID) == "" || strings.TrimSpace(req.ClientID) == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid completion request"})
 	}
-	isLegacy, err := h.affinity.IsLegacy(c.UserContext(), req.SessionID)
+	isLegacy, err := h.affinity.IsLegacySession(c.UserContext(), req.SessionID)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
 	}

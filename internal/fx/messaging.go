@@ -23,10 +23,21 @@ var MessagingModule = fx.Options(
 	fx.Provide(ProvideChatClient),
 	fx.Provide(ProvidePaymentByOrderClient),
 	fx.Provide(ProvidePaymentOnboardingPublisher),
+	fx.Provide(ProvidePaymentWebhookClients),
 	fx.Provide(ProvideUserClient),
 	fx.Provide(ProvideReviewClient),
 	fx.Provide(ProvideSearchClient),
 )
+
+// ProvidePaymentWebhookClients wires payment-service webhook RPCs and closes the channel at shutdown.
+func ProvidePaymentWebhookClients(lc fx.Lifecycle, cfg *config.Config) (grpcclient.PaymentWebhookClients, error) {
+	client, err := grpcclient.NewPaymentWebhookClients(cfg.PaymentService)
+	if err != nil {
+		return nil, err
+	}
+	lc.Append(fx.Hook{OnStop: func(context.Context) error { return client.Close() }})
+	return client, nil
+}
 
 // ProvideRegistrationPublisher constructs the saga client and wires its
 // lifecycle into FX shutdown.

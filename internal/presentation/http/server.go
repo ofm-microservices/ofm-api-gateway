@@ -17,6 +17,8 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/google/uuid"
+	"github.com/ofm-microservices/ofm-common/proto/paymentcheckout/v1"
+	"github.com/ofm-microservices/ofm-common/proto/paymentconnect/v1"
 )
 
 type server struct {
@@ -44,7 +46,11 @@ func NewServer(cfg config.HTTPConfig, log logging.Logger, dependencies ...any) (
 	var fallbackWrite migration.FallbackWriteClient
 	var fallbackRead migration.FallbackReadClient
 	var orderAffinity migration.OrderAffinity
+	var gigAffinity migration.GigAffinity
 	var sessionAffinity migration.SessionAffinity
+	var principalAffinity migration.PrincipalAffinity
+	var paymentCheckout paymentcheckoutv1.PaymentCheckoutServiceClient
+	var paymentConnect paymentconnectv1.PaymentOnboardingServiceClient
 	for _, dependency := range dependencies {
 		switch client := dependency.(type) {
 		case migration.FallbackWriteClient:
@@ -53,15 +59,28 @@ func NewServer(cfg config.HTTPConfig, log logging.Logger, dependencies ...any) (
 			fallbackRead = client
 		case migration.OrderAffinity:
 			orderAffinity = client
-			if affinity, ok := dependency.(migration.SessionAffinity); ok {
-				sessionAffinity = affinity
-			}
 		case migration.SessionAffinity:
 			sessionAffinity = client
+		case migration.GigAffinity:
+			gigAffinity = client
+		case migration.PrincipalAffinity:
+			principalAffinity = client
+		}
+		if client, ok := dependency.(paymentcheckoutv1.PaymentCheckoutServiceClient); ok {
+			paymentCheckout = client
+		}
+		if client, ok := dependency.(paymentconnectv1.PaymentOnboardingServiceClient); ok {
+			paymentConnect = client
 		}
 	}
+	if principalAffinity != nil {
+		app.Use(principalFallbackAffinityMiddleware(fallbackWrite, fallbackRead, principalAffinity, sessionAffinity, cfg.JWTAccessSecret, log))
+	}
+	if gigAffinity != nil {
+		app.Use(gigFallbackAffinityMiddleware(fallbackWrite, fallbackRead, gigAffinity, cfg.JWTAccessSecret, log))
+	}
 	if orderAffinity != nil {
-		app.Use(orderFallbackAffinityMiddleware(fallbackWrite, fallbackRead, orderAffinity, cfg.JWTAccessSecret, log))
+		app.Use(orderFallbackAffinityMiddleware(fallbackWrite, fallbackRead, orderAffinity, cfg.JWTAccessSecret, log, gigAffinity))
 	}
 	if fallbackWrite != nil {
 		app.Use(fallbackWriteMiddlewareWithAffinity(fallbackWrite, log, sessionAffinity, cfg.JWTAccessSecret))
@@ -74,6 +93,16 @@ func NewServer(cfg config.HTTPConfig, log logging.Logger, dependencies ...any) (
 		app: app,
 		cfg: cfg,
 		log: log.With(logging.String("module", "http-server")),
+	}
+	if paymentCheckout != nil && paymentConnect != nil {
+		app.Post("/v1/payments/webhook", stripePaymentWebhookHandler(paymentCheckout, fallbackWrite, cfg, log))
+		app.Post("/v1/freelancer/onboarding/webhook", stripeConnectWebhookHandler(paymentConnect, fallbackWrite, cfg, log))
+		app.Get("/v1/freelancer/onboarding/return", connectBrowserCallback("returned"))
+		app.Get("/v1/freelancer/onboarding/refresh", connectBrowserCallback("refresh_required"))
+		if cfg.FakeStripeEnabled {
+			app.Post("/v1/fake-stripe/webhooks/payment", paymentWebhookHandler(paymentCheckout, fallbackWrite, log))
+			app.Post("/v1/fake-stripe/webhooks/connect", connectWebhookHandler(paymentConnect, fallbackWrite, cfg, log))
+		}
 	}
 
 	return srv, nil
@@ -136,7 +165,27 @@ func fallbackReadMiddlewareWithLogger(client migration.FallbackReadClient, log l
 			requestPath += "?" + query
 		}
 		fallbackStarted := time.Now()
-		status, body, responseHeaders, fallbackErr := client.Read(context.WithoutCancel(c.UserContext()), requestPath, headers)
+		retryPolicy := fallbackReplayRetryPolicy{}
+		recoveryCtx, cancelRecovery := context.WithTimeout(context.WithoutCancel(c.UserContext()), retryPolicy.recoveryTimeout(http.MethodGet, c.Path()))
+		defer cancelRecovery()
+		var status int
+		var body []byte
+		var responseHeaders http.Header
+		var fallbackErr error
+		for attempt := 1; attempt <= retryPolicy.maxAttempts(http.MethodGet, c.Path()); attempt++ {
+			c.Locals(gatewayBackendLocalKey, "monolith")
+			status, body, responseHeaders, fallbackErr = client.Read(recoveryCtx, requestPath, headers)
+			if !retryPolicy.shouldRetryRead(status, fallbackErr) || attempt == retryPolicy.maxAttempts(http.MethodGet, c.Path()) {
+				break
+			}
+			timer := time.NewTimer(retryPolicy.backoff(attempt))
+			select {
+			case <-recoveryCtx.Done():
+				timer.Stop()
+				attempt = retryPolicy.maxAttempts(http.MethodGet, c.Path())
+			case <-timer.C:
+			}
+		}
 		fallbackResult := "accepted"
 		if fallbackErr != nil || status >= http.StatusBadRequest {
 			fallbackResult = "failed"
@@ -277,8 +326,8 @@ func fallbackWriteMiddlewareWithAffinity(client migration.FallbackWriteClient, l
 		var body []byte
 		var responseHeaders http.Header
 		var fallbackErr error
-		backoff := 250 * time.Millisecond
 		for attempt := 1; attempt <= retryAttempts; attempt++ {
+			c.Locals(gatewayBackendLocalKey, "monolith")
 			status, body, responseHeaders, fallbackErr = client.Replay(recoveryCtx, c.Method(), c.OriginalURL(), requestBody, headers)
 			// Order review creation can race the monolith's CDC projection of an
 			// order-completed event. Keep the same command/idempotency IDs while
@@ -289,14 +338,13 @@ func fallbackWriteMiddlewareWithAffinity(client migration.FallbackWriteClient, l
 			if attempt == retryAttempts {
 				break
 			}
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(retryPolicy.backoff(attempt))
 			select {
 			case <-recoveryCtx.Done():
 				timer.Stop()
 				attempt = retryAttempts
 			case <-timer.C:
 			}
-			backoff = min(backoff*2, 2*time.Second)
 		}
 		if fallbackErr != nil {
 			if log != nil {
@@ -315,7 +363,7 @@ func fallbackWriteMiddlewareWithAffinity(client migration.FallbackWriteClient, l
 			if sessionID == "" {
 				return fiber.ErrInternalServerError
 			}
-			if affinityErr := sessionAffinity.SetLegacy(context.WithoutCancel(c.UserContext()), sessionID); affinityErr != nil {
+			if affinityErr := sessionAffinity.SetLegacySession(context.WithoutCancel(c.UserContext()), sessionID); affinityErr != nil {
 				if log != nil {
 					log.Error("store fallback registration session affinity failed", logging.String("session_id", sessionID), logging.Err(affinityErr))
 				}
@@ -372,9 +420,22 @@ func metricsMiddleware(c *fiber.Ctx) error {
 		route = "unknown"
 	}
 	meter.ObserveHTTP(c.Method(), route, metrics.HTTPStatusClass(c.Response().StatusCode()), time.Since(started), len(c.Body()), len(c.Response().Body()))
+	if c.Method() != http.MethodOptions && (strings.HasPrefix(c.Path(), "/api/") || strings.HasPrefix(c.Path(), "/v1/") || strings.HasPrefix(c.Path(), "/v2/")) && route != "unknown" {
+		backend := "microservice"
+		if selected, ok := c.Locals(gatewayBackendLocalKey).(string); ok && selected == "monolith" {
+			backend = selected
+		}
+		result := "failed"
+		if err == nil && c.Response().StatusCode() >= http.StatusOK && c.Response().StatusCode() < http.StatusBadRequest {
+			result = "success"
+		}
+		meter.ObserveGatewayBackendRequest(backend, result)
+	}
 	meter.DecHTTPInFlight()
 	return err
 }
+
+const gatewayBackendLocalKey = "ofm.gateway.backend"
 
 // App returns the underlying Fiber application for route registration.
 func (s *server) App() *fiber.App {

@@ -12,6 +12,7 @@ import (
 	"api-gateway/internal/migration"
 	"github.com/gofiber/fiber/v2"
 	commonjwt "github.com/ofm-microservices/ofm-common/pkg/jwt"
+	"github.com/ofm-microservices/ofm-common/pkg/logging"
 )
 
 type fallbackReplayStub struct {
@@ -223,19 +224,19 @@ func TestFallbackReplayRetryPolicyScopesPreconditionRetryToReviewCreation(t *tes
 	}
 }
 
-func TestFallbackReplayRetryPolicyWaitsForGigPackageProjection(t *testing.T) {
+func TestFallbackReplayRetryPolicyBoundsGigPackageProjectionWait(t *testing.T) {
 	policy := fallbackReplayRetryPolicy{}
 	route := "/api/v2/orders/start"
-	if !policy.shouldRetrySticky(http.MethodPost, http.StatusServiceUnavailable, nil) {
+	if !policy.shouldRetrySticky(http.MethodPost, route, http.StatusServiceUnavailable, nil) {
 		t.Fatal("expected order start to retry while the gig package projection catches up")
 	}
-	if got, want := policy.maxAttempts(http.MethodPost, route), 18; got != want {
+	if got, want := policy.maxAttempts(http.MethodPost, route), 9; got != want {
 		t.Fatalf("order start replay attempts = %d, want %d", got, want)
 	}
-	if got, want := policy.recoveryTimeout(http.MethodPost, route), 45*time.Second; got != want {
+	if got, want := policy.recoveryTimeout(http.MethodPost, route), 15*time.Second; got != want {
 		t.Fatalf("order start recovery timeout = %s, want %s", got, want)
 	}
-	if policy.shouldRetrySticky(http.MethodPost, http.StatusBadRequest, nil) {
+	if policy.shouldRetrySticky(http.MethodPost, route, http.StatusBadRequest, nil) {
 		t.Fatal("must not retry permanent order validation errors")
 	}
 }
@@ -249,8 +250,21 @@ func TestFallbackReplayRetryPolicyWaitsForChatMessageProjection(t *testing.T) {
 	if !policy.shouldRetry(http.MethodPatch, path, http.StatusNotFound) {
 		t.Fatal("expected chat message edit to wait for its projection")
 	}
+	for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+		if !policy.shouldRetrySticky(method, path, http.StatusNotFound, nil) {
+			t.Errorf("sticky fallback must retry %s 404 while the message projection catches up", method)
+		}
+	}
 	if policy.shouldRetry(http.MethodDelete, "/api/v2/orders/order-123", http.StatusNotFound) {
 		t.Fatal("must not retry unrelated DELETE 404 responses")
+	}
+}
+
+func TestFallbackReplayRetryPolicyRetriesChatAttachmentCompletionUntilProjectionExists(t *testing.T) {
+	policy := fallbackReplayRetryPolicy{}
+	path := "/api/v2/users/buyer/orders/order-123/chat/attachments/complete"
+	if !policy.shouldRetry(http.MethodPost, path, http.StatusNotFound) {
+		t.Fatal("expected attachment completion to retry while the monolith file projection catches up")
 	}
 }
 
@@ -272,14 +286,24 @@ func TestFallbackReplayRetryPolicyRetriesTransientChatMutationErrors(t *testing.
 	}
 }
 
-func TestFallbackReplayRetryPolicyWaitsForObservedChatProjectionDelay(t *testing.T) {
+func TestFallbackReplayRetryPolicyBoundsChatProjectionWait(t *testing.T) {
 	policy := fallbackReplayRetryPolicy{}
 	route := "/api/v2/users/buyer/orders/order-123/chat/messages/message-123"
-	if got, want := policy.maxAttempts(http.MethodPatch, route), 45; got != want {
-		t.Fatalf("chat mutation attempts = %d, want %d to cover observed CDC delay", got, want)
+	if got, want := policy.maxAttempts(http.MethodPatch, route), 40; got != want {
+		t.Fatalf("chat mutation attempts = %d, want %d", got, want)
 	}
-	if got, want := policy.recoveryTimeout(http.MethodPatch, route), 90*time.Second; got != want {
+	if got, want := policy.recoveryTimeout(http.MethodPatch, route), 15*time.Second; got != want {
 		t.Fatalf("chat mutation recovery timeout = %s, want %s", got, want)
+	}
+	if got, want := policy.backoff(1)+policy.backoff(2), 350*time.Millisecond; got != want {
+		t.Fatalf("two retry backoffs = %s, want %s", got, want)
+	}
+	var retryDelay time.Duration
+	for attempt := 1; attempt < policy.maxAttempts(http.MethodPatch, route); attempt++ {
+		retryDelay += policy.backoff(attempt)
+	}
+	if retryDelay < 9*time.Second {
+		t.Fatalf("chat mutation retry delay budget = %s, want at least 9s for the measured 8.6s projection lag", retryDelay)
 	}
 }
 
@@ -312,7 +336,7 @@ func TestFallbackWriteMiddlewareLeavesRegistrationOwnerRoutingToItsHandler(t *te
 }
 
 func TestFallbackSignupRecordsLegacySessionOwner(t *testing.T) {
-	affinity := &orderAffinityStub{owners: make(map[string]bool)}
+	affinity := &isolatedSessionAffinityStub{owners: make(map[string]bool)}
 	replay := &registrationReplayStub{status: http.StatusAccepted, body: []byte(`{"session_id":"legacy-session"}`)}
 	app := fiber.New()
 	app.Use(fallbackWriteMiddlewareWithAffinity(replay, nil, affinity))
@@ -332,7 +356,7 @@ func TestFallbackSignupRecordsLegacySessionOwner(t *testing.T) {
 }
 
 func TestFallbackWriteMiddlewareReplaysRegistrationOnlyForLegacySession(t *testing.T) {
-	affinity := &orderAffinityStub{owners: map[string]bool{"legacy-session": true}}
+	affinity := &isolatedSessionAffinityStub{owners: map[string]bool{"legacy-session": true}}
 	replay := &registrationReplayStub{status: http.StatusAccepted, body: []byte(`{"verified":true}`)}
 	app := fiber.New()
 	app.Use(fallbackWriteMiddlewareWithAffinity(replay, nil, affinity))
@@ -350,7 +374,7 @@ func TestFallbackWriteMiddlewareReplaysRegistrationOnlyForLegacySession(t *testi
 
 type orderAffinityStub struct{ owners map[string]bool }
 
-func (s *orderAffinityStub) SetLegacy(_ context.Context, orderID string) error {
+func (s *orderAffinityStub) SetLegacyOrder(_ context.Context, orderID string) error {
 	if s.owners == nil {
 		s.owners = make(map[string]bool)
 	}
@@ -358,7 +382,7 @@ func (s *orderAffinityStub) SetLegacy(_ context.Context, orderID string) error {
 	return nil
 }
 
-func (s *orderAffinityStub) IsLegacy(_ context.Context, orderID string) (bool, error) {
+func (s *orderAffinityStub) IsLegacyOrder(_ context.Context, orderID string) (bool, error) {
 	return s.owners[orderID], nil
 }
 
@@ -367,6 +391,30 @@ type orderReplayStub struct {
 	headers  []http.Header
 	statuses []int
 	body     []byte
+}
+
+type isolatedSessionAffinityStub struct{ owners map[string]bool }
+
+func (s *isolatedSessionAffinityStub) SetLegacySession(_ context.Context, sessionID string) error {
+	if s.owners == nil {
+		s.owners = make(map[string]bool)
+	}
+	s.owners[sessionID] = true
+	return nil
+}
+
+func (s *isolatedSessionAffinityStub) IsLegacySession(_ context.Context, sessionID string) (bool, error) {
+	return s.owners[sessionID], nil
+}
+
+type orderOwnerReplayStub struct{ paths []string }
+
+func (s *orderOwnerReplayStub) Replay(_ context.Context, method, path string, _ []byte, _ http.Header) (int, []byte, http.Header, error) {
+	s.paths = append(s.paths, method+" "+path)
+	if path == "/api/v2/orders/start" {
+		return http.StatusCreated, []byte(`{"order_id":"legacy-order-1"}`), make(http.Header), nil
+	}
+	return http.StatusOK, []byte(`{"owner":"monolith"}`), make(http.Header), nil
 }
 
 func (s *orderReplayStub) Replay(_ context.Context, method, path string, _ []byte, headers http.Header) (int, []byte, http.Header, error) {
@@ -424,6 +472,88 @@ func TestFallbackOrderStartPinsReturnedOrderToMonolith(t *testing.T) {
 	}
 	if primaryChatCalls != 0 {
 		t.Fatalf("chat GET reached primary handler %d times, want 0", primaryChatCalls)
+	}
+}
+
+func TestOrderStartForMonolithOwnedGigStaysOnMonolith(t *testing.T) {
+	orderAffinity := &orderAffinityStub{owners: make(map[string]bool)}
+	gigAffinity := &gigAffinityStub{owners: map[string]bool{"legacy-gig-1": true}}
+	replay := &orderReplayStub{body: []byte(`{"order_id":"legacy-order-1","status":"draft"}`)}
+	primaryCalls := 0
+	app := fiber.New()
+	app.Use(orderFallbackAffinityMiddleware(replay, nil, orderAffinity, "", nil, gigAffinity))
+	app.Post("/api/v2/orders/start", func(*fiber.Ctx) error {
+		primaryCalls++
+		return fiber.ErrNotFound
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/api/v2/orders/start", strings.NewReader(`{"gig_id":"legacy-gig-1"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("order start status = %d, want 200 from monolith", resp.StatusCode)
+	}
+	if primaryCalls != 0 {
+		t.Fatalf("order saga was called %d times, want 0 for monolith-owned gig", primaryCalls)
+	}
+	if len(replay.paths) != 1 || replay.paths[0] != "POST /api/v2/orders/start" {
+		t.Fatalf("monolith replay calls = %v, want one order-start replay", replay.paths)
+	}
+	if !orderAffinity.owners["legacy-order-1"] {
+		t.Fatal("order created by monolith was not pinned to monolith ownership")
+	}
+}
+
+func TestHTTPServerKeepsOrderAffinitySeparateFromRegistrationSessionAffinity(t *testing.T) {
+	logger, err := logging.New("api-gateway", "test", "debug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderOwners := &orderAffinityStub{owners: make(map[string]bool)}
+	sessionOwners := &isolatedSessionAffinityStub{owners: make(map[string]bool)}
+	replay := &orderOwnerReplayStub{}
+	srv, err := NewServer(serverConfig(0), logger, replay, orderOwners, sessionOwners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := srv.App()
+	primaryDeliveryCalls := 0
+	app.Post("/api/v2/orders/start", func(*fiber.Ctx) error { return fiber.ErrServiceUnavailable })
+	app.Post("/api/v2/orders/:order_id/deliver", func(*fiber.Ctx) error {
+		primaryDeliveryCalls++
+		return nil
+	})
+
+	startResponse, err := app.Test(httptest.NewRequest(http.MethodPost, "/api/v2/orders/start", strings.NewReader(`{}`)), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startResponse.Body.Close()
+	if startResponse.StatusCode != http.StatusCreated {
+		t.Fatalf("fallback order start status = %d, want %d", startResponse.StatusCode, http.StatusCreated)
+	}
+	if !orderOwners.owners["legacy-order-1"] {
+		t.Fatal("fallback-created order was not recorded in the order affinity store")
+	}
+	if sessionOwners.owners["legacy-order-1"] {
+		t.Fatal("fallback-created order was incorrectly recorded as a registration session")
+	}
+
+	deliveryResponse, err := app.Test(httptest.NewRequest(http.MethodPost, "/api/v2/orders/legacy-order-1/deliver", strings.NewReader(`{}`)), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliveryResponse.Body.Close()
+	if deliveryResponse.StatusCode != http.StatusOK {
+		t.Fatalf("sticky delivery status = %d, want %d", deliveryResponse.StatusCode, http.StatusOK)
+	}
+	if primaryDeliveryCalls != 0 {
+		t.Fatalf("delivery reached the microservice handler %d times, want 0", primaryDeliveryCalls)
+	}
+	if len(replay.paths) != 2 {
+		t.Fatalf("monolith replay calls = %d, want order start and delivery", len(replay.paths))
 	}
 }
 
@@ -684,4 +814,3 @@ func TestOrderIDFromPathIncludesUserScopedChatRoutes(t *testing.T) {
 }
 
 var _ migration.OrderAffinity = (*orderAffinityStub)(nil)
-var _ migration.SessionAffinity = (*orderAffinityStub)(nil)
