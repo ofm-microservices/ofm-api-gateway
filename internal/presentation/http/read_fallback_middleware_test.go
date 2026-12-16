@@ -14,9 +14,10 @@ import (
 )
 
 type readFallbackStub struct {
-	calls   int
-	path    string
-	headers http.Header
+	calls    int
+	path     string
+	headers  http.Header
+	statuses []int
 }
 
 func TestReadDependencyFailureDoesNotFallbackClientErrors(t *testing.T) {
@@ -38,7 +39,11 @@ func (s *readFallbackStub) Read(_ context.Context, path string, headers http.Hea
 	s.calls++
 	s.path = path
 	s.headers = headers.Clone()
-	return http.StatusOK, []byte(`{"source":"monolith"}`), make(http.Header), nil
+	status := http.StatusOK
+	if len(s.statuses) >= s.calls {
+		status = s.statuses[s.calls-1]
+	}
+	return status, []byte(`{"source":"monolith"}`), make(http.Header), nil
 }
 
 var _ migration.FallbackReadClient = (*readFallbackStub)(nil)
@@ -72,6 +77,26 @@ func TestFallbackReadMiddlewareUsesMonolithAfterOnePrimaryAttempt(t *testing.T) 
 	}
 	if stub.path != "/api/v2/search?query=test" {
 		t.Fatalf("unexpected fallback path %q", stub.path)
+	}
+}
+
+func TestFallbackReadRetriesWhileMonolithProjectionCatchesUp(t *testing.T) {
+	stub := &readFallbackStub{statuses: []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusOK}}
+	app := fiber.New()
+	app.Use(fallbackReadMiddleware(stub))
+	app.Get("/api/v2/gigs/:gig_id/draft", func(*fiber.Ctx) error {
+		return fiber.ErrServiceUnavailable
+	})
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/v2/gigs/gig-123/draft", nil), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fallback read status = %d, want 200 after projection catch-up", resp.StatusCode)
+	}
+	if stub.calls != 3 {
+		t.Fatalf("fallback reads = %d, want 3", stub.calls)
 	}
 }
 

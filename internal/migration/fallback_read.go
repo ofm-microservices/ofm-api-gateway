@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // FallbackReadClient performs an idempotent GET against the monolith.
@@ -67,7 +69,7 @@ func NewFallbackReadClient(baseURL, bypassToken string, timeout time.Duration) (
 		timeout = 5 * time.Second
 	}
 	transport := &http.Transport{MaxConnsPerHost: 128, MaxIdleConns: 256, MaxIdleConnsPerHost: 128, IdleConnTimeout: 90 * time.Second}
-	return &fallbackReadClient{baseURL: baseURL, bypassToken: strings.TrimSpace(bypassToken), client: &http.Client{Timeout: timeout, Transport: transport}}, nil
+	return &fallbackReadClient{baseURL: baseURL, bypassToken: strings.TrimSpace(bypassToken), client: &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(transport)}}, nil
 }
 
 func (c *fallbackReadClient) Read(ctx context.Context, path string, headers http.Header) (int, []byte, http.Header, error) {

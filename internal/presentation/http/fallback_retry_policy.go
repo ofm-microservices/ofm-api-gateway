@@ -11,6 +11,14 @@ import (
 type fallbackReplayRetryPolicy struct{}
 
 func (fallbackReplayRetryPolicy) shouldRetry(method, route string, status int) bool {
+	if method == http.MethodPost && strings.Contains(route, "/chat/attachments/complete") {
+		switch status {
+		case http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			// Completion may race the chat-service CDC projection of the
+			// attachment upload. Replaying the same command is idempotent.
+			return true
+		}
+	}
 	if (method == http.MethodPatch || method == http.MethodDelete) && strings.Contains(route, "/chat/messages/") {
 		switch status {
 		case http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -35,28 +43,43 @@ func (fallbackReplayRetryPolicy) shouldRetry(method, route string, status int) b
 }
 
 func (fallbackReplayRetryPolicy) maxAttempts(method, route string) int {
-	if method == http.MethodPost && route == "/api/v2/orders/start" {
-		// Starting an order during fallback depends on the monolith's CDC
-		// projection of the selected gig's packages. Allow that projection to
-		// catch up before returning an unavailable response to the client.
-		return 18
+	if (method == http.MethodPatch || method == http.MethodDelete) && strings.Contains(route, "/chat/messages/") {
+		// Chat message events can take several seconds to pass through CDC and
+		// the migration bridge. Allow this idempotent mutation to wait within the
+		// shared 15-second recovery deadline for the measured projection lag.
+		return 40
 	}
-	if method != http.MethodGet && (strings.Contains(route, "/chat/") || strings.HasSuffix(route, "/attachments/complete")) {
-		return 45
+	if method == http.MethodPost && strings.Contains(route, "/chat/attachments/complete") {
+		return 40
 	}
-	return 7
+	return 9
 }
 
 func (policy fallbackReplayRetryPolicy) recoveryTimeout(method, route string) time.Duration {
-	if method == http.MethodPost && route == "/api/v2/orders/start" {
-		return 45 * time.Second
-	}
-	if policy.maxAttempts(method, route) > 7 {
-		return 90 * time.Second
-	}
-	return 20 * time.Second
+	// Helm configures the monolith HTTP client with a 15-second timeout. The
+	// replay context must not expire earlier than that client timeout: under
+	// mixed-fault load, valid monolith writes can take several seconds and still
+	// complete successfully after the old two-second deadline.
+	return 15 * time.Second
 }
 
-func (fallbackReplayRetryPolicy) shouldRetrySticky(method string, status int, err error) bool {
-	return method != http.MethodGet && (err != nil || status == http.StatusInternalServerError || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout)
+func (fallbackReplayRetryPolicy) backoff(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 100 * time.Millisecond
+	}
+	return 250 * time.Millisecond
+}
+
+func (policy fallbackReplayRetryPolicy) shouldRetrySticky(method, route string, status int, err error) bool {
+	if method == http.MethodGet {
+		return false
+	}
+	if err != nil || status == http.StatusInternalServerError || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
+		return true
+	}
+	return policy.shouldRetry(method, route, status)
+}
+
+func (fallbackReplayRetryPolicy) shouldRetryRead(status int, err error) bool {
+	return err != nil || status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
 }

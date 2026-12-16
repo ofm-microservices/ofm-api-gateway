@@ -24,7 +24,7 @@ func registrationFallbackAllowed(path string, body []byte, affinity migration.Se
 	if err := json.Unmarshal(body, &request); err != nil || strings.TrimSpace(request.SessionID) == "" {
 		return false
 	}
-	legacy, err := affinity.IsLegacy(ctx, request.SessionID)
+	legacy, err := affinity.IsLegacySession(ctx, request.SessionID)
 	return err == nil && legacy
 }
 

@@ -3,6 +3,7 @@ package http
 import (
 	"api-gateway/internal/migration"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -14,10 +15,41 @@ import (
 	"github.com/ofm-microservices/ofm-common/pkg/observability/metrics"
 )
 
-func orderFallbackAffinityMiddleware(write migration.FallbackWriteClient, read migration.FallbackReadClient, affinity migration.OrderAffinity, jwtSecret string, log logging.Logger) fiber.Handler {
+func orderFallbackAffinityMiddleware(write migration.FallbackWriteClient, read migration.FallbackReadClient, affinity migration.OrderAffinity, jwtSecret string, log logging.Logger, gigAffinities ...migration.GigAffinity) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if c.Get("X-Recovery-Replay") == "true" || c.Get("X-Recovery-Loop-Guard") == "true" {
 			return c.Next()
+		}
+		if c.Path() == "/api/v2/orders/start" && c.Method() == http.MethodPost && affinity != nil && len(gigAffinities) > 0 && gigAffinities[0] != nil {
+			var request struct {
+				GigID string `json:"gig_id"`
+			}
+			if json.Unmarshal(c.Body(), &request) == nil && strings.TrimSpace(request.GigID) != "" {
+				ctx := context.WithoutCancel(c.UserContext())
+				legacyGig, lookupErr := gigAffinities[0].IsLegacyGig(ctx, strings.TrimSpace(request.GigID))
+				if lookupErr != nil {
+					if log != nil {
+						log.Error("order start gig affinity lookup failed", logging.String("gig_id", request.GigID), logging.Err(lookupErr))
+					}
+					return fiber.ErrInternalServerError
+				}
+				if legacyGig {
+					if err := replayStickyMonolithRequest(c, strings.TrimSpace(request.GigID), write, read, jwtSecret, log); err != nil {
+						return err
+					}
+					if c.GetRespHeader("X-Fallback-Accepted") == "true" {
+						if orderID := fallbackOrderID(c.Response().Body()); orderID != "" {
+							if err := affinity.SetLegacyOrder(ctx, orderID); err != nil {
+								if log != nil {
+									log.Error("monolith-created order affinity store failed", logging.String("order_id", orderID), logging.Err(err))
+								}
+								return fiber.ErrInternalServerError
+							}
+						}
+					}
+					return nil
+				}
+			}
 		}
 		orderID := orderIDFromPath(c.Path())
 		ctx := context.WithoutCancel(c.UserContext())
@@ -25,7 +57,7 @@ func orderFallbackAffinityMiddleware(write migration.FallbackWriteClient, read m
 			err := c.Next()
 			if c.Path() == "/api/v2/orders/start" && affinity != nil && (c.GetRespHeader("X-Fallback-Accepted") == "true" || c.GetRespHeader("X-Read-Fallback") == "monolith") {
 				if createdOrderID := fallbackOrderID(c.Response().Body()); createdOrderID != "" {
-					if affinityErr := affinity.SetLegacy(ctx, createdOrderID); affinityErr != nil && log != nil {
+					if affinityErr := affinity.SetLegacyOrder(ctx, createdOrderID); affinityErr != nil && log != nil {
 						log.Error("fallback-created order affinity store failed", logging.String("order_id", createdOrderID), logging.Err(affinityErr))
 					}
 				}
@@ -35,7 +67,7 @@ func orderFallbackAffinityMiddleware(write migration.FallbackWriteClient, read m
 		if affinity == nil {
 			return c.Next()
 		}
-		legacy, err := affinity.IsLegacy(ctx, orderID)
+		legacy, err := affinity.IsLegacyOrder(ctx, orderID)
 		if err != nil {
 			if log != nil {
 				log.Error("order fallback affinity lookup failed", logging.String("order_id", orderID), logging.Err(err))
@@ -48,7 +80,7 @@ func orderFallbackAffinityMiddleware(write migration.FallbackWriteClient, read m
 
 		err = c.Next()
 		if c.GetRespHeader("X-Fallback-Accepted") == "true" || c.GetRespHeader("X-Read-Fallback") == "monolith" {
-			if affinityErr := affinity.SetLegacy(ctx, orderID); affinityErr != nil && log != nil {
+			if affinityErr := affinity.SetLegacyOrder(ctx, orderID); affinityErr != nil && log != nil {
 				log.Error("order fallback affinity store failed", logging.String("order_id", orderID), logging.Err(affinityErr))
 			}
 		}
@@ -57,6 +89,10 @@ func orderFallbackAffinityMiddleware(write migration.FallbackWriteClient, read m
 }
 
 func replayStickyOrderRequest(c *fiber.Ctx, orderID string, write migration.FallbackWriteClient, read migration.FallbackReadClient, jwtSecret string, log logging.Logger) error {
+	return replayStickyMonolithRequest(c, orderID, write, read, jwtSecret, log)
+}
+
+func replayStickyMonolithRequest(c *fiber.Ctx, ownerID string, write migration.FallbackWriteClient, read migration.FallbackReadClient, jwtSecret string, log logging.Logger) error {
 	started := time.Now()
 	path := c.Path()
 	if query := string(c.Request().URI().QueryString()); query != "" {
@@ -75,7 +111,24 @@ func replayStickyOrderRequest(c *fiber.Ctx, orderID string, write migration.Fall
 			headers.Set("X-Recovery-Replay", "true")
 			headers.Del("Authorization")
 		}
-		status, body, responseHeaders, err = read.Read(context.WithoutCancel(c.UserContext()), path, headers)
+		retryPolicy := fallbackReplayRetryPolicy{}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.UserContext()), retryPolicy.recoveryTimeout(http.MethodGet, c.Path()))
+		defer cancel()
+		attempts := retryPolicy.maxAttempts(http.MethodGet, c.Path())
+		for attempt := 1; attempt <= attempts; attempt++ {
+			c.Locals(gatewayBackendLocalKey, "monolith")
+			status, body, responseHeaders, err = read.Read(ctx, path, headers)
+			if !retryPolicy.shouldRetryRead(status, err) || attempt == attempts {
+				break
+			}
+			timer := time.NewTimer(retryPolicy.backoff(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				attempt = attempts
+			case <-timer.C:
+			}
+		}
 	} else if isWriteMethod(c.Method()) && write != nil {
 		commandID := c.Get("X-Command-ID")
 		if commandID == "" {
@@ -94,26 +147,22 @@ func replayStickyOrderRequest(c *fiber.Ctx, orderID string, write migration.Fall
 		}
 		retryPolicy := fallbackReplayRetryPolicy{}
 		attempts := retryPolicy.maxAttempts(c.Method(), c.Path())
-		timeout := 20 * time.Second
-		if attempts > 7 {
-			timeout = 45 * time.Second
-		}
+		timeout := retryPolicy.recoveryTimeout(c.Method(), c.Path())
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.UserContext()), timeout)
 		defer cancel()
-		backoff := 250 * time.Millisecond
 		for attempt := 1; attempt <= attempts; attempt++ {
+			c.Locals(gatewayBackendLocalKey, "monolith")
 			status, body, responseHeaders, err = write.Replay(ctx, c.Method(), c.OriginalURL(), append([]byte(nil), c.Body()...), headers)
-			if !retryPolicy.shouldRetrySticky(c.Method(), status, err) || attempt == attempts {
+			if !retryPolicy.shouldRetrySticky(c.Method(), c.Path(), status, err) || attempt == attempts {
 				break
 			}
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(retryPolicy.backoff(attempt))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				attempt = attempts
 			case <-timer.C:
 			}
-			backoff = min(backoff*2, 2*time.Second)
 		}
 	} else {
 		return c.Next()
@@ -125,7 +174,7 @@ func replayStickyOrderRequest(c *fiber.Ctx, orderID string, write migration.Fall
 	metrics.Global().ObserveMigrationFallback(routePattern(c), fallbackOperation(c.Method()), result, time.Since(started))
 	if err != nil || status >= http.StatusInternalServerError {
 		if log != nil {
-			log.Error("sticky order fallback failed", logging.String("order_id", orderID), logging.String("path", path), logging.Int("fallback_status", status), logging.String("fallback_body", string(body)), logging.Err(err))
+			log.Error("sticky monolith fallback failed", logging.String("owner_id", ownerID), logging.String("path", path), logging.Int("fallback_status", status), logging.String("fallback_body", string(body)), logging.Err(err))
 		}
 		return fiber.ErrServiceUnavailable
 	}
@@ -140,8 +189,8 @@ func replayStickyOrderRequest(c *fiber.Ctx, orderID string, write migration.Fall
 	c.Status(status)
 	if status >= http.StatusOK && status < http.StatusBadRequest {
 		c.Set("X-Fallback-Accepted", "true")
+		c.Set("X-Migration-Owner", "monolith")
 	}
-	c.Set("X-Migration-Owner", "monolith")
 	return c.Send(body)
 }
 

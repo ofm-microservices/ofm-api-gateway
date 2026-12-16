@@ -60,19 +60,19 @@ func (c *Controller) WithRequest(ctx context.Context, headers RequestHeaders) co
 	if profile == "" || profile == "none" || rate <= 0 || !targetAllowed(c.cfg.Target, target) {
 		return ctx
 	}
-	if rate > 1 {
-		rate /= 100
+	if rate > 100 {
+		rate = 100
 	}
-	if rate > 1 {
-		rate = 1
-	}
+	rate /= 100
 	if c.sampleRate() >= rate {
 		return ctx
 	}
 	values := requestmetadata.FromContext(ctx)
 	values.FaultProfile = profile
 	values.FaultTarget = target
-	values.FaultRate = "1"
+	// The gateway already sampled this HTTP request. Mark the downstream
+	// request as 100% so every matching backend call in this request is faulted.
+	values.FaultRate = "100"
 	values.FaultTestToken = c.cfg.TestToken
 	return requestmetadata.WithValues(ctx, values)
 }
