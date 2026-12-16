@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // LegacyReadClient reads normalized public responses from the monolith.
@@ -30,7 +32,7 @@ func NewLegacyReadClient(baseURL string, timeout time.Duration) (LegacyReadClien
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	return &legacyReadClient{baseURL: baseURL, client: &http.Client{Timeout: timeout}}, nil
+	return &legacyReadClient{baseURL: baseURL, client: &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(http.DefaultTransport)}}, nil
 }
 
 func (c *legacyReadClient) UserProfile(ctx context.Context, username, gigsCursor, reviewsCursor string) (json.RawMessage, int, error) {

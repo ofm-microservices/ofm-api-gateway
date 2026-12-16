@@ -28,6 +28,7 @@ func TestFallbackWritePathCoverage(t *testing.T) {
 		{"POST", "/api/v2/orders/{order_id}/confirm", "order-saga/payment"},
 		{"POST", "/api/v2/orders/{order_id}/requirements", "order-saga"},
 		{"POST", "/api/v2/orders/{order_id}/message", "order-saga/chat"},
+		{"POST", "/api/v2/orders/{order_id}/attachments/complete", "order-saga/file"},
 		{"POST", "/api/v2/orders/{order_id}/deliver", "order-saga"},
 		{"POST", "/api/v2/orders/{order_id}/accept", "order-saga"},
 		{"POST", "/api/v2/orders/{order_id}/request-revision", "order-saga"},

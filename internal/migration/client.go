@@ -12,6 +12,7 @@ import (
 
 	gateway "api-gateway/internal/domain"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 type recoveryMetadataContextKey struct{}
@@ -52,7 +53,7 @@ func NewLegacyRegistrationClient(baseURL, bypassToken string, timeout time.Durat
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	return &legacyClient{baseURL: baseURL, bypassToken: strings.TrimSpace(bypassToken), client: &http.Client{Timeout: timeout}}, nil
+	return &legacyClient{baseURL: baseURL, bypassToken: strings.TrimSpace(bypassToken), client: &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(http.DefaultTransport)}}, nil
 }
 
 func (c *legacyClient) Start(ctx context.Context, req gateway.SignUpRequest) (*gateway.SignUpResult, error) {

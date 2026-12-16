@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	gateway "api-gateway/internal/domain"
 )
 
@@ -35,7 +37,7 @@ func NewLegacySearchClient(baseURL string, timeout time.Duration) (LegacySearchC
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	return &legacySearchClient{baseURL: baseURL, client: &http.Client{Timeout: timeout}}, nil
+	return &legacySearchClient{baseURL: baseURL, client: &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(http.DefaultTransport)}}, nil
 }
 
 func (c *legacySearchClient) Search(ctx context.Context, req gateway.SearchRequest) (*gateway.SearchResponse, error) {
